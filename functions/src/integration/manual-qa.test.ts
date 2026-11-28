@@ -6,6 +6,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { ReviewsRerunAction } from '../actions/reviews/rerun-review';
 import { ReviewsStartAction } from '../actions/reviews/start-review';
 import { ReviewsSubmitAction } from '../actions/reviews/submit-review';
+import { SyncFromWebhookAction } from '../actions/github/sync-from-webhook';
 import { runnerJobSigningPrivateKey } from '../common/secrets';
 import { enqueueRunnerJob } from '../common/utils/runner-jobs';
 import { reviewRequestRefs } from '../common/utils/review-request';
@@ -219,4 +220,98 @@ test('expired manual jobs cannot authorize a claim; a new explicit request can r
   assert.equal((await start(f)).success, false); assert.equal((await current(f)).review.attempt, 2);
   assert.equal((await request(f)).success, true); assert.equal((await start(f)).data?.attempt, 3);
   assert.equal((await current(f)).review.history.length, 2);
+});
+
+for (const mode of ['enforce','shadow']) test(`QA ${mode} reconciles a merge completed during review without another webhook`, async () => {
+  const f = await fixture(mode);
+  assert.equal((await request(f)).success, true);
+  assert.equal((await start(f)).success, true);
+  const refs = f.issue.gitRefs.map((r: any) => ({...r, prState:'merged', headSha:String(r.prNumber).repeat(40)}));
+  await db.collection('issues').doc(f.id).update({status:'in_review',gitRefs:refs,reviewScopeInvalidatedAt:'2026-01-01T00:00:00Z'});
+  const before = await current(f);
+  await submit(f);
+  const approved = await current(f);
+  assert.equal(approved.review.state,'approved');
+  assert.equal(approved.review.qaMode,mode);
+  await qaDispatchTrigger.run({params:{issueId:f.id},data:{before:{data:()=>before},after:{data:()=>approved}}} as any);
+  assert.equal((await current(f)).status,mode === 'enforce' ? 'done' : 'in_review');
+});
+
+test('a manual review can resolve a stale approved scope after all PRs merged', async () => {
+  const f = await fixture('enforce');
+  const refs = f.issue.gitRefs.map((r: any) => ({...r,prState:'merged',headSha:String(r.prNumber).repeat(40)}));
+  await db.collection('issues').doc(f.id).update({status:'in_review',gitRefs:refs});
+  assert.equal((await request(f)).success,false, 'ordinary merged issues are not dispatched');
+  await db.collection('issues').doc(f.id).update({reviewScopeInvalidatedAt:'2026-01-01T00:00:00Z'});
+  assert.equal((await request(f)).success,true);
+  assert.equal((await start(f)).success,true);
+  const before=await current(f); await submit(f); const approved=await current(f);
+  await qaDispatchTrigger.run({params:{issueId:f.id},data:{before:{data:()=>before},after:{data:()=>approved}}} as any);
+  assert.equal((await current(f)).status,'done');
+});
+
+for (const mode of ['enforce','shadow']) test(`first QA ${mode} reconciles an earlier unmet self-check after final merge`, async () => {
+  const f = await fixture(mode);
+  const initial = await current(f);
+  await db.collection('issues').doc(f.id).update({review:{state:'pending',attempt:0},devSelfCheckAt:'2026-01-01T00:00:00Z',devSelfCheck:[{criterionId:'criterion',result:'not_met',evidence:'old'}]});
+  assert.equal((await request(f)).success,true);
+  assert.equal((await start(f)).success,true);
+  const refs = initial.gitRefs.map((r: any) => ({...r,prState:'merged',headSha:String(r.prNumber).repeat(40)}));
+  await db.collection('issues').doc(f.id).update({status:'in_review',gitRefs:refs});
+  const before=await current(f); assert.equal(before.reviewScopeInvalidatedAt,undefined);
+  await submit(f); const approved=await current(f);
+  await qaDispatchTrigger.run({params:{issueId:f.id},data:{before:{data:()=>before},after:{data:()=>approved}}} as any);
+  assert.equal((await current(f)).status,mode === 'enforce' ? 'done' : 'in_review');
+});
+
+test('legacy approval without recorded mode is re-reviewed after merge rather than trusted as enforce', async () => {
+  const f = await fixture('enforce');
+  const refs=f.issue.gitRefs.map((r: any)=>({...r,prState:'merged',headSha:String(r.prNumber).repeat(40)}));
+  const oldReview={state:'approved',attempt:2,reviewerId:f.qa,completedAt:'2026-01-02T00:00:00Z',prs:refs,criteriaResults:[{criterionId:'criterion',result:'pass'}]};
+  await db.collection('issues').doc(f.id).update({status:'in_review',gitRefs:refs,review:oldReview,devSelfCheckAt:'2026-01-01T00:00:00Z',devSelfCheck:[{criterionId:'criterion',result:'not_met'}]});
+  assert.equal((await request(f)).success,true);
+  assert.equal((await start(f)).success,true);
+  const before=await current(f); await submit(f); const approved=await current(f);
+  assert.equal(approved.review.qaMode,'enforce');
+  await qaDispatchTrigger.run({params:{issueId:f.id},data:{before:{data:()=>before},after:{data:()=>approved}}} as any);
+  assert.equal((await current(f)).status,'done');
+});
+
+test('legacy approval remains recoverable after an intervening shadow review', async () => {
+  const f=await fixture('shadow');
+  const refs=f.issue.gitRefs.map((r: any)=>({...r,prState:'merged',headSha:String(r.prNumber).repeat(40)}));
+  await db.collection('issues').doc(f.id).update({status:'in_review',gitRefs:refs,review:{state:'approved',attempt:2,reviewerId:f.qa,completedAt:'2026-01-02T00:00:00Z',prs:refs,criteriaResults:[{criterionId:'criterion',result:'pass'}]},devSelfCheckAt:'2026-01-01T00:00:00Z',devSelfCheck:[{criterionId:'criterion',result:'not_met'}]});
+  assert.equal((await request(f)).success,true); assert.equal((await start(f)).success,true); await submit(f);
+  assert.equal((await current(f)).review.qaMode,'shadow');
+  await db.collection('agents').doc(f.qa).update({qaMode:'enforce'});
+  assert.equal((await request(f)).success,true); assert.equal((await start(f)).success,true);
+  const before=await current(f); await submit(f); const approved=await current(f);
+  await qaDispatchTrigger.run({params:{issueId:f.id},data:{before:{data:()=>before},after:{data:()=>approved}}} as any);
+  assert.equal((await current(f)).status,'done');
+});
+
+test('QA cannot submit an approval when a webhook changes the reviewed scope during head lookup', async () => {
+  const f = await fixture('enforce');
+  assert.equal((await request(f)).success,true);
+  assert.equal((await start(f)).success,true);
+  class WebhookForRace extends SyncFromWebhookAction { execute() { return this.handleAction(); } }
+  const newRepo = `owner/new-${f.id}`;
+  await db.collection('github_installations').doc(f.ws).update({repositoryFullNames:['owner/app','owner/backend',newRepo]});
+  let changed = false;
+  const stub = mock.method(github, 'getPullRequestHeadSha', async (_installation: string, repo: string, number: number) => {
+    if (!changed) {
+      changed = true;
+      await new WebhookForRace({actionCode:'github.syncFromWebhook',data:{event:'pull_request',prAction:'opened',repoFullName:newRepo,branch:'pul/corrected',prNumber:3,headSha:'3'.repeat(40),prBody:'Closes INT-334'}}).execute();
+    }
+    return String(number).repeat(40);
+  });
+  try {
+    const result = await new ReviewsSubmitAction({actionCode:'reviews.submit',data:{issueId:f.id,verdict:'Aprobado',findings:[],criteriaResults:[{criterionId:'criterion',result:'pass',evidence:'ok'}]}},f.qa).run();
+    assert.equal(changed,true);
+    assert.equal(result.success,false);
+    const issue=await current(f);
+    assert.notEqual(issue.review.state,'approved');
+    assert.notEqual(issue.status,'done');
+    assert.ok(issue.reviewScopeInvalidatedAt);
+  } finally { stub.mock.restore(); }
 });
