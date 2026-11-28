@@ -75,7 +75,10 @@ export function assertQaPrepared(proof: any, project: any, workspaceId: string, 
 }
 
 export function assertQaReviewedHeads(reviewed: Array<{ repoFullName: string; prNumber: number; headSha: string }> | undefined, prs: Array<{ repoFullName: string; prNumber: number }>, current: Array<{ repoFullName: string; prNumber: number; headSha: string }>) {
-  if (!reviewed?.length || prs.some((pr) => !reviewed.some((entry) => entry.repoFullName === pr.repoFullName && entry.prNumber === pr.prNumber && current.some((head) => head.repoFullName === entry.repoFullName && head.prNumber === entry.prNumber && head.headSha === entry.headSha)))) {
+  if (!reviewed?.length || reviewed.length !== prs.length || current.length !== prs.length ||
+      new Set(prs.map((pr) => `${pr.repoFullName}#${pr.prNumber}`)).size !== prs.length ||
+      new Set(reviewed.map((pr) => `${pr.repoFullName}#${pr.prNumber}`)).size !== reviewed.length ||
+      prs.some((pr) => !reviewed.some((entry) => entry.repoFullName === pr.repoFullName && entry.prNumber === pr.prNumber && current.some((head) => head.repoFullName === entry.repoFullName && head.prNumber === entry.prNumber && head.headSha === entry.headSha)))) {
     throw new Error('QA infraestructura: el head cambió o perdió acceso desde el snapshot; repetí el preflight y la revisión.');
   }
 }

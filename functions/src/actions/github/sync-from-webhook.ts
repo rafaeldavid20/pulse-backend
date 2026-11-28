@@ -178,7 +178,11 @@ export class SyncFromWebhookAction extends PlatformActionHandler {
       const uncovered = uncoveredNotMetCriteria({ ...issue, gitRefs: nextRefs });
       const orphans = orphanPendingWork(issue);
       const openBlockers = openBlockerFindings(issue);
-      const invalidReviewScope = reviewGoesStale || (!!issue.reviewScopeInvalidatedAt && !hasCurrentApproval({ ...issue, gitRefs: nextRefs }));
+      const runningScopeChanged = issue.review?.state === 'running' && Array.isArray(issue.review.prs) &&
+        (nextRefs.length !== issue.review.prs.length || nextRefs.some((ref: any) =>
+          !issue.review.prs.some((pr: any) => pr.repoFullName === ref.repoFullName && pr.prNumber === ref.prNumber &&
+            (!ref.headSha || ref.headSha === pr.headSha))));
+      const invalidReviewScope = reviewGoesStale || runningScopeChanged || (!!issue.reviewScopeInvalidatedAt && !hasCurrentApproval({ ...issue, gitRefs: nextRefs }));
       const blockedFromClosing =
         afterRepoWork === 'done' && (invalidReviewScope || uncovered.length > 0 || orphans.length > 0 || openBlockers.length > 0);
       const desiredStatus = blockedFromClosing ? 'in_review' : afterRepoWork;
@@ -227,6 +231,7 @@ export class SyncFromWebhookAction extends PlatformActionHandler {
         statusChanged = true;
       }
 
+      if (runningScopeChanged) updates.reviewScopeInvalidatedAt = now;
       if (reviewGoesStale || reviewIsOrphaned) {
         updates['review.state'] = 'stale';
         if (reviewGoesStale) updates.reviewScopeInvalidatedAt = now;

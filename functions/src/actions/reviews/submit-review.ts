@@ -230,7 +230,23 @@ export class ReviewsSubmitAction extends PlatformActionHandler {
     }
 
     updates.review = cleanUndefined(nextReview);
-    await issueRef.update(updates);
+    // Recheck the reviewed scope in the same transaction that publishes it.
+    const scope = (doc: FirebaseFirestore.DocumentData) => {
+      const refs = Array.isArray(doc.gitRefs) && doc.gitRefs.length ? doc.gitRefs : doc.git ? [doc.git] : [];
+      return refs.map((r: any) => JSON.stringify([r.repoFullName || null, r.branch || null, r.prNumber ?? null, r.headSha || null])).sort();
+    };
+    await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(issueRef);
+      if (!freshSnap.exists) throw new Error('El issue ya no existe.');
+      const fresh = freshSnap.data()!;
+      if (fresh.review?.state !== 'running' || fresh.review.claimedBy !== actorUid ||
+          fresh.review.attempt !== review.attempt || fresh.review.requestJobId !== review.requestJobId ||
+          JSON.stringify(scope(fresh)) !== JSON.stringify(scope(issue))) {
+        throw new Error('QA infraestructura: cambió el alcance o la revisión durante el envío; repetí el preflight y la revisión.');
+      }
+      if (updates.labelIds) updates.labelIds = Array.from(new Set([...(fresh.labelIds || []), ...updates.labelIds]));
+      tx.update(issueRef, updates);
+    });
 
     if (qaMode === 'enforce') {
       await this.notifyOutcome(db, issue, data.issueId, outcome, capped, actorUid, prs, verdict, needsHumanLeadId);

@@ -6,6 +6,7 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { ReviewsRerunAction } from '../actions/reviews/rerun-review';
 import { ReviewsStartAction } from '../actions/reviews/start-review';
 import { ReviewsSubmitAction } from '../actions/reviews/submit-review';
+import { SyncFromWebhookAction } from '../actions/github/sync-from-webhook';
 import { runnerJobSigningPrivateKey } from '../common/secrets';
 import { enqueueRunnerJob } from '../common/utils/runner-jobs';
 import { reviewRequestRefs } from '../common/utils/review-request';
@@ -287,4 +288,30 @@ test('legacy approval remains recoverable after an intervening shadow review', a
   const before=await current(f); await submit(f); const approved=await current(f);
   await qaDispatchTrigger.run({params:{issueId:f.id},data:{before:{data:()=>before},after:{data:()=>approved}}} as any);
   assert.equal((await current(f)).status,'done');
+});
+
+test('QA cannot submit an approval when a webhook changes the reviewed scope during head lookup', async () => {
+  const f = await fixture('enforce');
+  assert.equal((await request(f)).success,true);
+  assert.equal((await start(f)).success,true);
+  class WebhookForRace extends SyncFromWebhookAction { execute() { return this.handleAction(); } }
+  const newRepo = `owner/new-${f.id}`;
+  await db.collection('github_installations').doc(f.ws).update({repositoryFullNames:['owner/app','owner/backend',newRepo]});
+  let changed = false;
+  const stub = mock.method(github, 'getPullRequestHeadSha', async (_installation: string, repo: string, number: number) => {
+    if (!changed) {
+      changed = true;
+      await new WebhookForRace({actionCode:'github.syncFromWebhook',data:{event:'pull_request',prAction:'opened',repoFullName:newRepo,branch:'pul/corrected',prNumber:3,headSha:'3'.repeat(40),prBody:'Closes INT-334'}}).execute();
+    }
+    return String(number).repeat(40);
+  });
+  try {
+    const result = await new ReviewsSubmitAction({actionCode:'reviews.submit',data:{issueId:f.id,verdict:'Aprobado',findings:[],criteriaResults:[{criterionId:'criterion',result:'pass',evidence:'ok'}]}},f.qa).run();
+    assert.equal(changed,true);
+    assert.equal(result.success,false);
+    const issue=await current(f);
+    assert.notEqual(issue.review.state,'approved');
+    assert.notEqual(issue.status,'done');
+    assert.ok(issue.reviewScopeInvalidatedAt);
+  } finally { stub.mock.restore(); }
 });
