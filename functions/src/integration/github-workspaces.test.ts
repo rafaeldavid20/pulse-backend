@@ -258,3 +258,29 @@ test('branch creation rechecks QA approval after GitHub returns', async () => {
     assert.equal(issue.review.state,'stale'); assert.ok(issue.reviewScopeInvalidatedAt); assert.equal(issue.gitRefs.length,2);
   } finally {stub.mock.restore();}
 });
+
+test('webhook rechecks an approval submitted after issue lookup before changing PR scope', async () => {
+  const f = await fixture();
+  await db.collection('github_installations').doc(f.id).update({repositoryFullNames:f.repos.slice(0,2)});
+  const id=`issue-webhook-race-${f.id}`, branch='pul/tes-379-race';
+  const ref={repoFullName:f.repos[0],branch,prNumber:1,prState:'open',headSha:'a'.repeat(40)};
+  const issueRef=db.collection('issues').doc(id);
+  await issueRef.set({workspaceId:f.a,teamId:'team-test',identifier:'TES-379',status:'in_review',git:ref,gitRefs:[ref],review:{state:'running',attempt:1}});
+  const original=db.runTransaction.bind(db);
+  let interleaved=false;
+  const stub=mock.method(db,'runTransaction',async (fn:any, options?:any) => {
+    if (!interleaved) {
+      interleaved=true;
+      await issueRef.update({review:{state:'approved',qaMode:'enforce',attempt:1,prs:[ref]}});
+    }
+    return original(fn,options);
+  });
+  try {
+    await new Webhook({actionCode:'github.syncFromWebhook',data:{event:'pull_request',prAction:'opened',repoFullName:f.repos[1],branch,prNumber:2,headSha:'b'.repeat(40),prBody:'Closes TES-379'}}).execute();
+    const issue=(await issueRef.get()).data()!;
+    assert.equal(interleaved,true);
+    assert.equal(issue.gitRefs.length,2);
+    assert.equal(issue.review.state,'stale');
+    assert.ok(issue.reviewScopeInvalidatedAt);
+  } finally { stub.mock.restore(); }
+});
