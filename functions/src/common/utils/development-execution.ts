@@ -16,7 +16,7 @@ export function developmentState(issue: any, jobs: any[], runs: any[], now = Dat
   const refs = Array.isArray(issue.gitRefs) ? issue.gitRefs : issue.git ? [issue.git] : [];
   const unpublishedChanges = Array.isArray(issue.devSelfCheckHeadScope) && issue.devSelfCheckHeadScope.some((head: any) => {
     const ref = refs.find((entry: any) => entry.repoFullName === head.repo);
-    return typeof head.headSha === 'string' && typeof ref?.headSha === 'string' && head.headSha !== ref.headSha;
+    return typeof head.headSha === 'string' && !!head.headSha && (!ref?.prNumber || typeof ref.headSha !== 'string' || head.headSha !== ref.headSha);
   });
   return { state, ...(latest ? { jobId: latest.id, jobStatus: expired ? 'expired' : latest.status } : {}), active: state === 'running' || state === 'queued', ...(unpublishedChanges ? { unpublishedChanges: true } : {}) };
 }
