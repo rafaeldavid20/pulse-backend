@@ -1,8 +1,8 @@
 export interface PublicationTarget {
-  repo: string; branch: string; base: string; appId: string; installationId: string; slug: string; sha?: string;
+  repo: string; branch: string; base: string; appId: string; installationId: string; slug: string; sha?: string; existingBranch?: boolean; newBranch?: boolean;
 }
 export function publicationPayload(targets: PublicationTarget[] = []): string {
-  return JSON.stringify([...targets].sort((a, b) => a.repo.localeCompare(b.repo)).map(t => [t.repo, t.branch, t.base, t.appId, t.installationId, t.slug, t.sha || '']));
+  return JSON.stringify([...targets].sort((a, b) => a.repo.localeCompare(b.repo)).map(t => [t.repo, t.branch, t.base, t.appId, t.installationId, t.slug, t.sha || '', ...((t.existingBranch || t.newBranch) ? [!!t.existingBranch, !!t.newBranch] : [])]));
 }
 export function validBranch(value: any): boolean {
   return typeof value === 'string' && value.length <= 200 && !/\.\.|@\{|[\s~^:?*\[\\]|\/\/|\.$|\.lock(?:\/|$)|^\/|\/$/.test(value) && value.split('/').every((p: string) => p && !p.startsWith('.'));

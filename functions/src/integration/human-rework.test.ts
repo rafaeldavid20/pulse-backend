@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomBytes } from 'crypto';
 import { initializeApp, getApps } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import { RequestReworkAction } from '../actions/reviews/request-rework';
 import { runnerJobSigningPrivateKey } from '../common/secrets';
 import { todayKey } from '../common/utils/dispatch-counter';
@@ -41,7 +41,7 @@ async function fixture() {
     db.collection('agents').doc(agentId).set({ id: agentId, workspaceId, role: 'dev', kind: 'codex', ownerMemberId: owner, visibility: 'personal', enabled: true, autonomousMode: true, runnerId }),
     db.collection('agents').doc(qaId).set({ id: qaId, workspaceId, role: 'qa', kind: 'codex', enabled: true, qaMode: 'shadow', maxReviewAttempts: 2 }),
     db.collection('runners').doc(runnerId).set({ id: runnerId, workspaceId, ownerMemberId: owner, status: 'online', maxConcurrentJobs: 10,
-      lastHeartbeatAt: now, readinessCheckedAt: now, readiness: { workspaceId, jobProtocolVersion: 3,
+      lastHeartbeatAt: now, readinessCheckedAt: now, readiness: { workspaceId, jobProtocolVersion: 3, partialRecoveryVersion: 1,
         identities: [{ agentId, kind: 'codex', role: 'dev' }], providers: { codex: { cli: true, session: true } },
         githubApps: ['owner/backend', 'owner/app'].map(repo => ({ repo, projectId, appId: '1', installationId: '2', slug: 'test-app', base: 'main', ready: true })) } }),
   ]);
@@ -315,8 +315,8 @@ for (const kind of ['pending', 'delivered', 'lease', 'run-lease'] as const) test
 
 test('expired jobs/leases reconcile transactionally; distinct concurrent requests reserve one replacement', async () => {
   const f = await fixture(); await initialFailure(f);
-  const old = db.collection('runner_jobs').doc(`old-${f.issueId}`);
-  await old.set({ issueId: f.issueId, agentId: f.agentId, runnerId: f.runnerId, mode: 'task', status: 'delivered', expiresAt: '2000-01-01T00:00:00Z' });
+  const old = db.collection('runner_jobs').doc(`rjob-old-${f.issueId}`);
+  await old.set({ id:old.id, workspaceId:f.workspaceId, projectId:f.projectId, issueId: f.issueId, agentId: f.agentId, runnerId: f.runnerId, repoFullName:'owner/backend', contextRepos:['owner/backend','owner/app'], issuedAt:'1999-12-31T00:00:00Z', mode: 'task', status: 'delivered', expiresAt: '2000-01-01T00:00:00Z' });
   await db.collection('issues').doc(f.issueId).update({ 'agent.state': 'claimed', agentActivity: { old: { role: 'dev', expiresAt: '2000-01-01T00:00:00Z' } } });
   const results = await Promise.all([development(f, 'replacement-one'), development(f, 'replacement-two')]);
   assert.equal(results.filter(r => r.success).length, 1); assert.equal((await counts(f)).budget, 1);
@@ -457,4 +457,58 @@ test('returned attempt-zero rework can retry a failed job without renewing the h
   const issue = (await db.collection('issues').doc(f.issueId).get()).data()!;
   assert.equal(issue.runBudgetResetAt, reset); assert.equal(issue.review.attempt, 0);
   assert.deepEqual(issue.review.findings, f.previous.findings);
+});
+
+test('manual retry signs the exact failed partial commits for the original Runner', async () => {
+  const f=await fixture(); const previousId=`rjob-old-${f.issueId}`; const head='b'.repeat(40);
+  await db.collection('runner_jobs').doc(previousId).set({id:previousId,workspaceId:f.workspaceId,projectId:f.projectId,issueId:f.issueId,agentId:f.agentId,runnerId:f.runnerId,repoFullName:'owner/backend',contextRepos:['owner/backend'],mode:'rework',status:'failed',issuedAt:'2026-01-01T00:00:00Z',publication:{execution:'failed',repositories:[{repo:'owner/backend',branch:f.git.branch,sha:head,stage:'pending'}]}});
+  await db.collection('runners').doc(f.runnerId).update({'readiness.partialRecoveryVersion':1});
+  const result=await request(f); assert.equal(result.success,true,JSON.stringify(result));
+  const job=(await db.collection('runner_jobs').doc(result.data!.jobId).get()).data()!;
+  assert.equal(job.continuationOf,previousId); assert.deepEqual(job.continuationHeads,[{repo:'owner/backend',headSha:head}]);
+  assert.match(job.signature,/^[A-Za-z0-9_-]+$/);
+});
+
+test('a Runner without partial recovery support does not start a conflicting retry', async () => {
+  const f=await fixture(); const previousId=`rjob-old-${f.issueId}`;
+  await db.collection('runner_jobs').doc(previousId).set({id:previousId,workspaceId:f.workspaceId,projectId:f.projectId,issueId:f.issueId,agentId:f.agentId,runnerId:f.runnerId,repoFullName:'owner/backend',contextRepos:['owner/backend'],mode:'rework',status:'failed',issuedAt:'2026-01-01T00:00:00Z',publication:{execution:'failed',repositories:[{repo:'owner/backend',branch:f.git.branch,sha:'b'.repeat(40),stage:'pending'}]}});
+  await db.collection('runners').doc(f.runnerId).update({'readiness.partialRecoveryVersion':null});
+  const result=await request(f); assert.equal(result.success,false);
+  assert.equal((await db.collection('runner_jobs').where('issueId','==',f.issueId).get()).size,1);
+});
+
+test('manual development continues an existing open PR without a QA rejection', async () => {
+  const f=await fixture();
+  await db.collection('issues').doc(f.issueId).update({status:'in_progress',review:FieldValue.delete()});
+  const result=await development(f,'continue-existing-pr');
+  assert.equal(result.success,true,JSON.stringify(result));
+  const job=(await db.collection('runner_jobs').doc(result.data!.jobId).get()).data()!;
+  const target=job.publicationTargets.find((entry:any)=>entry.repo==='owner/backend');
+  assert.equal(job.mode,'task'); assert.equal(target.branch,f.git.branch); assert.equal(target.existingBranch,true);
+});
+
+test('a multi-repo failed run recovers unpublished repos while reworking the existing PR', async () => {
+  const f=await fixture(); const previousId=`rjob-old-${f.issueId}`;
+  await db.collection('runner_jobs').doc(previousId).set({id:previousId,workspaceId:f.workspaceId,projectId:f.projectId,issueId:f.issueId,agentId:f.agentId,runnerId:f.runnerId,repoFullName:'owner/backend',contextRepos:['owner/backend','owner/app'],mode:'task',status:'failed',issuedAt:'2026-01-01T00:00:00Z',publication:{execution:'failed',repositories:[{repo:'owner/backend',branch:'pul/old',sha:'b'.repeat(40),stage:'pending'},{repo:'owner/app',branch:'pul/old',sha:'c'.repeat(40),stage:'pending'}]}});
+  const result=await request(f); assert.equal(result.success,true,JSON.stringify(result));
+  const job=(await db.collection('runner_jobs').doc(result.data!.jobId).get()).data()!;
+  assert.deepEqual(job.contextRepos,['owner/app','owner/backend']);
+  assert.equal(job.publicationTargets.find((t:any)=>t.repo==='owner/backend').branch,f.git.branch);
+  assert.equal(job.publicationTargets.find((t:any)=>t.repo==='owner/app').newBranch,true);
+  assert.equal(job.continuationHeads.length,2);
+});
+
+test('one development action returns an escalated QA rejection and resumes the same PR idempotently', async () => {
+  const f=await fixture();
+  await db.collection('issues').doc(f.issueId).update({status:'in_progress','review.state':'needs_human','review.attempt':2,'review.previousAssigneeId':f.agentId});
+  const preview=await developmentStatus(f); assert.equal(preview.success,true,JSON.stringify(preview));
+  assert.equal(preview.data!.available,true); assert.equal(preview.data!.mode,'rework');
+  const first=await development(f,'resume-escalated-01'); assert.equal(first.success,true,JSON.stringify(first));
+  const again=await development(f,'resume-escalated-01'); assert.equal(again.success,true,JSON.stringify(again));
+  assert.equal(first.data!.jobId,again.data!.jobId);
+  const job=(await db.collection('runner_jobs').doc(first.data!.jobId).get()).data()!;
+  assert.equal(job.mode,'rework'); assert.equal(job.publicationTargets[0].branch,f.git.branch);
+  const after=(await db.collection('issues').doc(f.issueId).get()).data()!;
+  assert.equal(after.review.history.at(-1).state,'needs_human');
+  assert.equal(after.review.history.at(-1).findings[0].message,'Fix regression');
 });
