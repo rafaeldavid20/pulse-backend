@@ -2,7 +2,7 @@ import { cleanUndefined } from './clean';
 import { FieldValue, Firestore } from 'firebase-admin/firestore';
 import { sign, createHash } from 'crypto';
 import { activityLease } from './run-activity';
-import { activeDevelopmentJob, hasExecutionLease } from './development-execution';
+import { activeDevelopmentJob, hasExecutionLease, terminalDevelopmentJob } from './development-execution';
 import { nanoid } from 'nanoid';
 import { publicationPayload, PublicationTarget, validBranch } from './runner-publication';
 import { isTransientRunnerPreflight, runnerPreflight } from './runner-preflight';
@@ -30,7 +30,7 @@ export function runnerJobPayload(job: Omit<RunnerJob, 'signature'>): string {
   // Firestore (p. ej. deliveredAt) alteren la verificación del Runner.
   const contextRepos = [...new Set(job.contextRepos || [job.repoFullName])].sort().join(',');
   const fields = [job.id, job.workspaceId, job.issueId, job.agentId, job.runnerId, job.repoFullName, contextRepos, job.mode, job.issuedAt, job.expiresAt, job.signatureAlgorithm, job.signingKeyId];
-  return (job.protocolVersion === 3 ? [...fields, 3, job.projectId, publicationPayload(job.publicationTargets), job.recoveryOf || '', ...(job.prPublicationMode !== undefined ? [job.prPublicationMode] : [])] : job.protocolVersion === 2 ? [...fields, 2, job.projectId] : fields).join('.');
+  return (job.protocolVersion === 3 ? [...fields, 3, job.projectId, publicationPayload(job.publicationTargets), job.recoveryOf || '', ...(job.prPublicationMode !== undefined ? [job.prPublicationMode] : []), ...(job.continuationOf ? [job.continuationOf, JSON.stringify([...(job.continuationHeads || [])].sort((a, b) => a.repo.localeCompare(b.repo)).map(h => [h.repo, h.headSha]))] : [])] : job.protocolVersion === 2 ? [...fields, 2, job.projectId] : fields).join('.');
 }
 
 export function signRunnerJob(job: Omit<RunnerJob, 'signature'>, privateKey: string): string {
@@ -51,7 +51,7 @@ export async function enqueueRunnerJob(
   const expiresAt = new Date(Date.now() + JOB_TTL_MS).toISOString();
   const contextRepos = [...new Set(input.contextRepos || [input.repoFullName])].sort();
   // The caller cannot override the authenticated agent setting.
-  const { prPublicationMode: _ignoredMode, ...dispatchInput } = input;
+  const { prPublicationMode: _ignoredMode, continuationOf: _ignoredContinuation, continuationHeads: _ignoredHeads, ...dispatchInput } = input;
   const unsigned = { id: `rjob-${nanoid(12)}`, ...dispatchInput, contextRepos, issuedAt, expiresAt, signatureAlgorithm: 'ed25519' as const, signingKeyId };
   let job: RunnerJob = { ...unsigned, signature: '' };
   const agentRef = db.collection('agents').doc(job.agentId);
@@ -124,7 +124,7 @@ export async function enqueueRunnerJob(
           throw new RunnerDispatchError('enqueue', ['El traspaso ya fue enviado o cambió.'], true);
         }
       } else if (reservation.mode === 'task') {
-        if (job.mode !== 'task' || !['todo', 'in_progress'].includes(issue.status) || issue.review?.state || (issue.gitRefs || [issue.git]).some((ref: any) => ref?.prNumber)) throw new Error('El issue requiere resolver su revisión o PR existente antes de iniciar desarrollo.');
+        if (job.mode !== 'task' || !['todo', 'in_progress'].includes(issue.status) || issue.review?.state || (issue.gitRefs || [issue.git]).some((ref: any) => ref?.prNumber && (ref.merged || !['open', 'draft'].includes(ref.prState)))) throw new Error('El issue requiere resolver su revisión o PR cerrado antes de iniciar desarrollo.');
       } else if (job.mode !== 'rework' || developmentReview?.state !== 'changes_requested' || developmentReview.attempt !== reservation.attempt || (!humanRequest && issue.review.reworkDispatchedForAttempt === reservation.attempt)) {
         throw new RunnerDispatchError('enqueue', ['El intento de retrabajo ya fue enviado o cambió.'], true);
       }
@@ -172,8 +172,27 @@ export async function enqueueRunnerJob(
       const issueJobs = await transaction.get(db.collection('runner_jobs').where('issueId', '==', job.issueId));
       if (issueJobs.docs.some(snap => ['pending', 'delivered'].includes(snap.data().status) && (!Number.isFinite(Date.parse(snap.data().expiresAt)) || Date.parse(snap.data().expiresAt) > Date.now()))) throw new RunnerDispatchError('enqueue', ['La issue espera a que termine el job activo.'], false, true);
     }
+    // Only an explicitly requested dev retry may resume the last failed run.
+    // Derive the identity and exact commits from Firestore, never from the caller.
+    let continuationOf: string | undefined;
+    let continuationHeads: Array<{repo: string; headSha: string}> | undefined;
+    if (humanRequest && issueJobs) {
+      const previous = issueJobs.docs.map(s => s.data()).filter(j => j.mode !== 'review').sort((a, b) => String(b.issuedAt).localeCompare(String(a.issuedAt)))[0];
+      if (previous?.status === 'canceled' && previous.continuationOf && !previous.publication) throw new RunnerDispatchError('preflight', ['La recuperación anterior fue cancelada. Revisá los worktrees conservados antes de continuar.']);
+      const failedBeforeAgent = previous?.continuationOf && !previous.publication && ['validate-job', 'local-preflight', 'load-run-config', 'prepare-worktrees'].includes(previous.failure?.phase);
+      const original = failedBeforeAgent ? issueJobs.docs.find(s => s.id === previous.continuationOf)?.data() : previous;
+      if (previous && terminalDevelopmentJob(previous) && original) {
+        if (original.publication?.execution === 'completed' && original.publication.repositories?.length) throw new RunnerDispatchError('preflight', ['Hay una publicación pendiente. Usá Reintentar publicación para conservar el trabajo y los PR existentes.']);
+        if (original.workspaceId !== job.workspaceId || original.issueId !== job.issueId || original.agentId !== job.agentId || original.runnerId !== job.runnerId || original.projectId !== job.projectId) throw new RunnerDispatchError('preflight', ['El trabajo anterior pertenece a otro agente o Runner. Recuperalo con el Runner original antes de continuar.']);
+        if ([...new Set<string>(original.contextRepos || [original.repoFullName])].sort().join(',') !== contextRepos.join(',')) throw new RunnerDispatchError('preflight', ['Los repositorios del trabajo anterior cambiaron. Revisá el diagnóstico antes de continuar.']);
+        continuationOf = original.id;
+        continuationHeads = (original.publication?.execution === 'failed' ? original.publication.repositories : []).map((r: any) => ({repo: r.repo, headSha: r.sha}));
+        if (new Set(continuationHeads!.map(h => h.repo)).size !== continuationHeads!.length || continuationHeads!.some(h => !contextRepos.includes(h.repo) || !/^[a-f0-9]{40}$/.test(h.headSha))) throw new RunnerDispatchError('preflight', ['El alcance del trabajo parcial cambió. Revisá el diagnóstico antes de continuar.']);
+      }
+    }
     const runner = await transaction.get(db.collection('runners').doc(job.runnerId));
     const preflight = runnerPreflight({ ...agent.data(), id: job.agentId }, runner.exists ? { ...runner.data(), id: job.runnerId } : null, job.workspaceId, contextRepos, job.mode, Date.now(), true, !!input.recoveryOf);
+    if (continuationOf && runner.data()?.readiness?.partialRecoveryVersion !== 1) throw new RunnerDispatchError('preflight', ['Actualizá el Runner original para recuperar el trabajo parcial antes de continuar.']);
     if (!preflight.ready) throw new RunnerDispatchError('preflight', preflight.problems.map((problem) => `${problem.message} ${problem.action}`), false, job.mode === 'review' && isTransientRunnerPreflight(preflight, runner.data()));
     const active = await transaction.get(db.collection('runner_jobs').where('runnerId', '==', job.runnerId));
     const activeJobs = active.docs.filter((snap) => ['pending', 'delivered'].includes(snap.data().status) && (!Number.isFinite(Date.parse(snap.data().expiresAt)) || Date.parse(snap.data().expiresAt) > Date.now()));
@@ -186,7 +205,7 @@ export async function enqueueRunnerJob(
     if (!access) throw new RunnerDispatchError('preflight', ['El proyecto del issue debe declarar repos autorizados en este workspace; el contexto de revisión debe incluir todos los repos actuales del proyecto y sus PRs.']);
     if (reservation && reservation !== true && reservation.mode === 'rework' && !input.recoveryOf) {
       const currentRepos = reworkRepositories(issue, access.repos, job.repoFullName);
-      if (currentRepos.join(',') !== contextRepos.join(',')) throw new RunnerDispatchError('enqueue', ['Los PRs del issue cambiaron; volvé a solicitar la corrección.']);
+      if ((!continuationOf && currentRepos.join(',') !== contextRepos.join(',')) || (continuationOf && currentRepos.some(repo => !contextRepos.includes(repo)))) throw new RunnerDispatchError('enqueue', ['Los PRs del issue cambiaron; volvé a solicitar la corrección.']);
     }
     let prPublicationMode = agent.data()?.prPublicationMode ?? 'draft';
     let publicationTargets: PublicationTarget[] | undefined;
@@ -199,9 +218,12 @@ export async function enqueueRunnerJob(
         const original = input.publicationTargets?.find(t => t.repo === repo);
         const ref = (issueData.gitRefs || []).find((r: any) => r.repoFullName === repo) || (issueData.git?.repoFullName === repo ? issueData.git : null);
         const issuePrefix = /^[A-Za-z]{2,10}-\d+$/.test(issueData.identifier || '') ? `${issueData.identifier.toLowerCase()}-` : '';
-        const branch = input.recoveryOf ? original?.branch : job.mode === 'rework' ? ref?.branch : `pul/${issuePrefix}${job.id}`;
+        const existingBranch = job.mode === 'task' && !!ref?.prNumber && !ref.merged && ['open', 'draft'].includes(ref.prState);
+        if (job.mode === 'rework' && ref?.prNumber && (ref.merged || !['open','draft'].includes(ref.prState))) throw new Error('El trabajo recuperado apunta a un PR cerrado. Revisá el diagnóstico antes de continuar.');
+        const newBranch = job.mode === 'rework' && !!continuationOf && !ref?.prNumber;
+        const branch = input.recoveryOf ? original?.branch : (job.mode === 'rework' && !newBranch) || existingBranch ? ref?.branch : `pul/${issuePrefix}${job.id}`;
         if (!validBranch(branch) || !branch.startsWith('pul/') || !validBranch(original?.base || binding.base)) throw new Error('Falta la rama autorizada para retrabajo/publicación.');
-        return { repo, branch, base: original?.base || binding.base, appId: binding.appId, installationId: binding.installationId, slug: binding.slug, ...(original?.sha ? { sha: original.sha } : {}) };
+        return { repo, branch, base: original?.base || binding.base, appId: binding.appId, installationId: binding.installationId, slug: binding.slug, ...(existingBranch ? { existingBranch: true } : {}), ...(newBranch ? { newBranch: true } : {}), ...(original?.sha ? { sha: original.sha } : {}) };
       });
     }
     if (input.recoveryOf) {
@@ -219,9 +241,10 @@ export async function enqueueRunnerJob(
       }
     }
     if (!['draft', 'ready'].includes(prPublicationMode)) throw new Error('Modo de publicación de PR inválido.');
+    if (publicationTargets?.some(t => t.existingBranch || t.newBranch) && runner.data()?.readiness?.partialRecoveryVersion !== 1) throw new RunnerDispatchError('preflight', ['Actualizá el Runner para continuar un PR existente.']);
     const supportsPublicationMode = localApp && runner.data()?.readiness?.prPublicationModeVersion === 1;
     if (job.mode !== 'review' && prPublicationMode === 'ready' && !supportsPublicationMode) throw new RunnerDispatchError('preflight', ['Actualizá @pulsehub/runner y reiniciá el servicio para publicar PR listos para revisión.']);
-    const envelope = { ...(supportsPublicationMode ? { prPublicationMode } : {}), ...unsigned, projectId: access.projectId, protocolVersion: localApp ? 3 as const : 2 as const, ...(publicationTargets ? { publicationTargets } : {}) };
+    const envelope = { ...(supportsPublicationMode ? { prPublicationMode } : {}), ...unsigned, ...(continuationOf ? { continuationOf, continuationHeads } : {}), projectId: access.projectId, protocolVersion: localApp ? 3 as const : 2 as const, ...(publicationTargets ? { publicationTargets } : {}) };
     try {
       job = { ...envelope, signature: signRunnerJob(envelope, privateKey) };
     } catch {

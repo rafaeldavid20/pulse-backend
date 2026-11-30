@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import { activityLease } from '../../common/utils/run-activity';
 import { checkWorkspaceDispatchBudget } from '../../common/utils/dispatch-counter';
-import { activeDevelopmentJob, developmentState, hasExecutionLease } from '../../common/utils/development-execution';
+import { activeDevelopmentJob, developmentState, hasExecutionLease, terminalDevelopmentJob } from '../../common/utils/development-execution';
 import { runnerPreflight } from '../../common/utils/runner-preflight';
 import { getFirestore } from 'firebase-admin/firestore';
 import { PlatformActionHandler } from '../../common/platform-actions/handler';
@@ -39,15 +39,20 @@ export class RequestReworkAction extends PlatformActionHandler {
     const statusOnly = this.actionCode === 'issues.developmentStatus';
     const exceptions = statusOnly ? [] : manualBudgetExceptions(this.action.data.budgetExceptions);
     if (!statusOnly && (requestId !== undefined || this.actionCode === 'issues.requestDevelopment') && (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(requestId))) throw new Error('La solicitud necesita un identificador válido para poder reintentar sin duplicar el trabajo.');
-    const comment = this.action.data.comment ?? (this.actionCode === 'reviews.requestRework' ? '' : 'Corregí los findings abiertos del intento vigente de QA y continuá los mismos PRs.');
+    const issue = (await db.collection('issues').doc(issueId).get()).data()!;
+    const escalated = issue.review?.state === 'needs_human' && ['todo', 'in_progress'].includes(issue.status);
+    const returnedReview = returnedDevelopmentReview(issue);
+    const review = escalated ? { ...issue.review, state: 'changes_requested', attempt: 0 } : returnedReview || issue.review;
+    const pendingHandoff = (issue.pendingRepoWork || []).find((entry: any) => !entry.dispatchedAt);
+    const mode = pendingHandoff ? 'handoff' : review?.state === 'changes_requested' ? 'rework' : 'task';
+    const instruction = mode === 'rework' ? 'Revisá todos los hallazgos del intento vigente de QA, incluso los marcados como corregidos; verificá que sus cambios estén en los PR publicados, resolvé los que falten y continuá los mismos PRs.' : 'Desarrollá la issue y cumplí todos sus criterios de aceptación.';
+    const supplied = this.action.data.comment;
+    const commentLimit = this.actionCode === 'reviews.requestRework' ? 4000 : 3700;
+    if (supplied !== undefined && (typeof supplied !== 'string' || !supplied.trim() || supplied.length > commentLimit)) throw new Error(`Escribí un comentario para el agente (máximo ${commentLimit} caracteres).`);
+    const comment = this.actionCode === 'reviews.requestRework' ? supplied ?? '' : supplied ? `${instruction}\n\nIndicaciones adicionales: ${supplied.trim()}` : instruction;
     if (typeof comment !== 'string' || !comment.trim() || comment.length > 4000) {
       throw new Error('Escribí un comentario para el agente (máximo 4000 caracteres).');
     }
-    const issue = (await db.collection('issues').doc(issueId).get()).data()!;
-    const returnedReview = returnedDevelopmentReview(issue);
-    const review = returnedReview || issue.review;
-    const pendingHandoff = (issue.pendingRepoWork || []).find((entry: any) => !entry.dispatchedAt);
-    const mode = pendingHandoff ? 'handoff' : review?.state === 'changes_requested' ? 'rework' : 'task';
     const [jobs, runs] = await Promise.all([
       db.collection('runner_jobs').where('issueId', '==', issueId).get(),
       db.collection('agent_runs').where('issueId', '==', issueId).get(),
@@ -69,12 +74,12 @@ export class RequestReworkAction extends PlatformActionHandler {
       }
       if (!['todo', 'in_progress', 'in_review'].includes(issue.status)) throw new Error('Reabrí el issue y pasalo a Por hacer antes de ejecutar desarrollo.');
       if (state.active) throw new Error('Hay un job en cola o una ejecución viva. Esperá a que termine; consultá el diagnóstico del Runner.');
-      if (mode === 'task' && (issue.review?.state || issue.status === 'in_review' || (issue.gitRefs || [issue.git]).some((ref: any) => ref?.prNumber))) throw new Error('Resolvé la revisión o el PR existente antes de iniciar desarrollo. Para una revisión escalada, usá Devolver al agente.');
+      if (mode === 'task' && (issue.review?.state || issue.status === 'in_review' || (issue.gitRefs || [issue.git]).some((ref: any) => ref?.prNumber && (ref.merged || !['open', 'draft'].includes(ref.prState))))) throw new Error('Resolvé la revisión o el PR cerrado antes de iniciar desarrollo. Para una revisión escalada, usá Devolver al agente.');
       if (this.actionCode === 'reviews.requestRework' && mode !== 'rework') throw new Error('Solo se puede solicitar una corrección cuando QA pidió cambios.');
       const qaId = review?.reviewerId || review?.dispatchedTo;
       const qa = qaId ? (await db.collection('agents').doc(qaId).get()).data() : undefined;
       const attempt = review?.attempt;
-      if (mode === 'rework' && (!Number.isInteger(attempt) || (attempt < 1 && !returnedReview) || attempt >= (qa?.maxReviewAttempts ?? 2))) {
+      if (mode === 'rework' && (!Number.isInteger(attempt) || (attempt < 1 && !returnedReview && !escalated) || attempt >= (qa?.maxReviewAttempts ?? 2))) {
         throw new Error('No quedan intentos de revisión disponibles; usá la recuperación de una revisión escalada.');
       }
       const budget = await checkIssueRunBudget(db, issue.workspaceId, issueId, undefined, exceptions.filter((e): e is 'issue-run-limit' | 'issue-cost-cap' => e.startsWith('issue-')));
@@ -87,12 +92,26 @@ export class RequestReworkAction extends PlatformActionHandler {
       const flaggedRepo = review?.findings?.find((finding: any) => finding.status === 'open' && ['major', 'blocker'].includes(finding.severity) && finding.repoFullName)?.repoFullName;
       const target = pendingHandoff?.repoFullName || flaggedRepo || repoFullName;
       if (!target) throw new Error('No se pudo resolver el repositorio a corregir.');
-      const contextRepos = mode === 'rework' ? reworkRepositories(issue, access.repos, target) : access.repos;
+      let contextRepos = mode === 'rework' ? reworkRepositories(issue, access.repos, target) : access.repos;
+      if (mode === 'rework') {
+        const previous = jobs.docs.map(s => s.data()).filter(j => j.mode !== 'review').sort((a, b) => String(b.issuedAt).localeCompare(String(a.issuedAt)))[0];
+        const source = previous?.continuationOf && !previous.publication && ['validate-job', 'local-preflight', 'load-run-config', 'prepare-worktrees'].includes(previous.failure?.phase) ? jobs.docs.find(s => s.id === previous.continuationOf)?.data() : previous;
+        if (previous && terminalDevelopmentJob(previous) && source && source.publication?.execution !== 'completed') {
+          const originalRepos: string[] = source.contextRepos || [source.repoFullName];
+          if (originalRepos.some(repo => !access.repos.includes(repo))) throw new Error('Los repositorios del trabajo anterior ya no están autorizados. Revisá el diagnóstico antes de continuar.');
+          contextRepos = [...new Set([...contextRepos, ...originalRepos])].sort();
+        }
+      }
       if (!access.repos.includes(target)) throw new Error('Elegí un repositorio destino autorizado por el proyecto y GitHub.');
       const runner = (await db.collection('runners').doc(agent.runnerId).get()).data();
       const preflight = runnerPreflight({ ...agent, id: agentId }, runner ? { ...runner, id: agent.runnerId } : null, issue.workspaceId, contextRepos, mode, Date.now(), true);
       if (runner?.readiness?.jobProtocolVersion === 3 && contextRepos.some(repo => !runner.readiness.githubApps?.some((binding: any) => binding.projectId === access.projectId && binding.repo === repo && binding.ready))) throw new Error('Configurá y verificá una GitHub App local para cada repositorio del trabajo en el Runner.');
       if (!preflight.ready) throw new Error(preflight.problems.map(p => `${p.message} ${p.action}`).join(' '));
+      const previousJob = jobs.docs.map(s => s.data()).filter(j => j.mode !== 'review').sort((a, b) => String(b.issuedAt).localeCompare(String(a.issuedAt)))[0];
+      if (terminalDevelopmentJob(previousJob) && previousJob?.publication?.execution === 'completed' && previousJob.publication.repositories?.length) throw new Error('Hay una publicación pendiente. Usá Reintentar publicación para conservar los PR existentes.');
+      if (previousJob?.status === 'canceled' && previousJob.continuationOf && !previousJob.publication) throw new Error('La recuperación anterior fue cancelada. Revisá los worktrees conservados antes de continuar.');
+      if (state.partialRecovery && runner?.readiness?.partialRecoveryVersion !== 1) throw new Error('Actualizá el Runner original para revisar y recuperar el trabajo parcial antes de continuar.');
+      if (mode === 'task' && (issue.gitRefs || [issue.git]).some((ref: any) => ref?.prNumber) && runner?.readiness?.partialRecoveryVersion !== 1) throw new Error('Actualizá el Runner para continuar el PR existente.');
       if (statusOnly) {
         const preview = await db.runTransaction(tx => checkWorkspaceDispatchBudget(tx, db, issue.workspaceId, false));
         if (!preview.allowed) throw preview.reason === 'paused' ? new Error('Los agentes están pausados. Reanudalos en Ajustes de agentes.') : budgetBlocked(preview.reason, preview.limit ?? preview.capUsd);
@@ -106,6 +125,12 @@ export class RequestReworkAction extends PlatformActionHandler {
         const runnerJobs = await db.collection('runner_jobs').where('runnerId', '==', agent.runnerId).get();
         if (runnerJobs.docs.filter(s => activeDevelopmentJob(s.data())).length >= (runner!.maxConcurrentJobs || 1)) throw new Error('El Runner alcanzó su capacidad de jobs activos. Esperá a que termine otro job.');
         return { ...state, mode, available: true };
+      }
+      if (escalated) {
+        const { ReturnToAgentAction } = await import('./return-to-agent');
+        const returned = await new ReturnToAgentAction({actionCode:'reviews.returnToAgent', data:{issueId, comment:comment.trim(), requestId, budgetExceptions:exceptions}}, callerUid).run();
+        if (!returned.success || !returned.data?.development?.success || !returned.data.development.data?.jobId) throw new Error(returned.data?.development?.error || returned.error || 'No se pudo iniciar la corrección; revisá el diagnóstico y reintentá.');
+        return {issueId, jobId:returned.data.development.data.jobId, mode:'rework'};
       }
       const job = await enqueueRunnerJob(db, {
         workspaceId: issue.workspaceId, projectId: access.projectId, issueId, agentId,

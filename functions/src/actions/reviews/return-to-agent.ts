@@ -89,9 +89,9 @@ export class ReturnToAgentAction extends PlatformActionHandler {
 
     // The human return must actually request a signed continuation. If readiness
     // fails, pending+history remains recoverable through requestDevelopment.
-    const requestId = `return-${createHash('sha256').update(`${data.issueId}:${actorUid}:${now}`).digest('hex')}`;
+    const requestId = typeof data.requestId === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(data.requestId) ? data.requestId : `return-${createHash('sha256').update(`${data.issueId}:${actorUid}:${now}`).digest('hex')}`;
     const development = await new RequestReworkAction({ actionCode: 'issues.requestDevelopment', data: {
-      issueId: data.issueId, requestId, comment: String(data.comment).trim(),
+      issueId: data.issueId, requestId, comment: String(data.comment).trim(), budgetExceptions: data.budgetExceptions,
     } }, actorUid, undefined, 'issues.requestDevelopment').run();
     return { issueId: data.issueId, assigneeId, status: 'in_progress', development };
   }
