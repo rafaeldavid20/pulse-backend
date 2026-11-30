@@ -25,7 +25,7 @@ function optionalCounter(value: unknown, name: string): number | undefined {
 export function parseRunnerUsageReport(value: unknown, provider: string): RunnerUsageReport {
   // Legacy/unknown agent kinds can still finish a job. Their usage format is
   // unsupported, so discard the entire report rather than storing raw fields.
-  if (provider !== 'claude' && provider !== 'codex') return { usage: null };
+  if (provider !== 'claude' && provider !== 'codex' && provider !== 'gemini') return { usage: null };
   if (value === undefined || value === null) return { usage: null };
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('El reporte de uso debe ser un objeto.');
   const report = value as Record<string, unknown>;
@@ -49,7 +49,7 @@ export function parseRunnerUsageReport(value: unknown, provider: string): Runner
     inputTokens = direct + (cacheReadInputTokens ?? 0) + (cacheCreationInputTokens ?? 0);
     if (!Number.isSafeInteger(inputTokens)) throw new Error('inputTokens excede el rango seguro.');
   } else {
-    // Codex input_tokens already includes cached_input_tokens.
+    // Codex and Gemini input_tokens already include cached_input_tokens.
     inputTokens = counter(raw.input_tokens, 'input_tokens');
     outputTokens = counter(raw.output_tokens, 'output_tokens');
     cacheReadInputTokens = optionalCounter(raw.cached_input_tokens, 'cached_input_tokens');

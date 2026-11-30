@@ -9,7 +9,7 @@ export const candidateId = z.string().regex(/^dir-[a-f0-9]{64}$/);
 export const profilePatch = z.object({ model: modelId.nullable().optional(), directories: z.array(z.object({ repo: repoId, candidateId: candidateId.nullable() }).strict()).max(100).optional() }).strict();
 export const profileInput = z.object({ agentId: profileId, runnerId: profileId, op: z.enum(['read', 'request']), refresh: z.boolean().optional(), requestId: z.string().uuid().optional(), expectedRevision: revision.optional(), patch: profilePatch.optional() }).strict();
 export const profileSnapshot = z.object({
-  version: z.literal(1), revision, provider: z.enum(['codex', 'claude']), model: modelId.nullable(), modelValid: z.boolean(), models: z.array(modelId).max(100),
+  version: z.literal(1), revision, provider: z.enum(['codex', 'claude', 'gemini']), model: modelId.nullable(), modelValid: z.boolean(), models: z.array(modelId).max(100),
   directories: z.array(z.object({ repo: repoId, selected: candidateId.nullable(), valid: z.boolean(), candidates: z.array(z.object({ id: candidateId, alias: z.string().regex(/^Checkout [1-9][0-9]{0,3}$/) }).strict()).max(100) }).strict()).max(100),
 }).strict();
 export const profileResult = z.object({ requestId: z.string().uuid(), status: z.enum(['applied', 'validation_failed', 'conflict', 'expired', 'forbidden']), revision: revision.optional() }).strict();

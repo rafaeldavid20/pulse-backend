@@ -5,7 +5,7 @@
 // dominio de Pulse. Para cambiar algo de acá, editá ese archivo y corré
 // `npm run sync:types` desde `pulse-app`.
 //
-// SOURCE_HASH: 5ad587b0dc5fb880
+// SOURCE_HASH: c55a8d48ff95163d
 // ============================================================
 
 /**
@@ -63,7 +63,7 @@ export type MemberRole = 'owner' | 'admin' | 'member';
 export type CycleStatus = 'upcoming' | 'active' | 'completed';
 
 /** `chatgpt` se conserva para los agentes creados antes de TES-284. */
-export type AgentKind = 'claude' | 'codex' | 'chatgpt';
+export type AgentKind = 'claude' | 'codex' | 'gemini' | 'chatgpt';
 
 /** Un agente personal ejecuta trabajo de su dueño; uno público es compartido por admins. */
 export type AgentVisibility = 'personal' | 'public';

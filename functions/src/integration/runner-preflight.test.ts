@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'crypto';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
+import { CreateAgentAction } from '../actions/agents/create-agent';
+import { ListAgentsAction } from '../actions/agents/list-agents';
 import { PreflightAgentAction } from '../actions/runners/preflight-agent';
 import { UpdateAgentAction } from '../actions/agents/update-agent';
 import { enqueueRunnerJob } from '../common/utils/runner-jobs';
@@ -360,3 +362,34 @@ for (const mode of ['handoff', 'rework'] as const) {
     assert.deepEqual(await counts(f), { jobs: 1, runs: 1, budget: 1 });
   });
 }
+
+test('Gemini Dev and QA are persisted, listed and gated on local authentication', async () => {
+  const f = await fixture();
+  const runnerRef = db.collection('runners').doc(f.runnerId);
+  const identities = ['dev', 'qa'].map(role => ({ agentId: `${f.agentId}-gemini-${role}`, kind: 'gemini', role }));
+  for (const identity of identities) {
+    const { agentId, kind, role } = identity;
+    const request = { actionCode: 'agents.create' as const, data: { workspaceId: f.workspaceId, agentId, kind, role, displayName: `Gemini ${role}` } };
+    const created = await new CreateAgentAction(request, f.owner).run();
+    assert.equal(created.success, true, created.error);
+    const binding = await new UpdateAgentAction({ actionCode: 'agents.update', data: { agentId, runnerId: f.runnerId } }, f.owner).run();
+    assert.equal(binding.success, true, binding.error);
+  }
+  const listed = await new ListAgentsAction({ actionCode: 'agents.list', data: { workspaceId: f.workspaceId } }, f.owner).run();
+  assert.equal(listed.success, true, listed.error);
+  for (const { agentId, kind, role } of identities) {
+    const stored = listed.data?.agents.find((agent: any) => agent.id === agentId);
+    assert.equal(stored?.kind, kind);
+    assert.equal(stored?.role, role);
+  }
+
+  await runnerRef.update({ 'readiness.identities': identities, 'readiness.providers.gemini': { cli: true, session: false } });
+  const preflight = (agentId: string) => new PreflightAgentAction({ actionCode: 'runners.preflight', data: { agentId, repos: ['owner/repo'] } }, f.owner).run();
+  for (const { agentId } of identities) {
+    const unavailable = await preflight(agentId);
+    assert.equal(unavailable.data?.ready, false);
+    assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /Gemini CLI/);
+  }
+  await runnerRef.update({ 'readiness.providers.gemini.session': true });
+  for (const { agentId } of identities) assert.equal((await preflight(agentId)).data?.ready, true);
+});
