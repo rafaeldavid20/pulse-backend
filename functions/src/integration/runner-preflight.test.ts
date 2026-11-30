@@ -392,12 +392,21 @@ test('Antigravity Dev and QA are persisted, listed and gated on local authentica
   assert.deepEqual(usageAgents.filter(agent => agent.kind === provider).map(agent => agent.id).sort(),
     identities.map(identity => identity.agentId).sort());
 
-  await runnerRef.update({ 'readiness.identities': identities, [`readiness.providers.${provider}`]: { cli: true, session: false } });
+  await runnerRef.update({ 'readiness.identities': identities, [`readiness.providers.${provider}`]: { cli: true, session: false, probeFailure: 'authentication_required' } });
   const preflight = (agentId: string) => new PreflightAgentAction({ actionCode: 'runners.preflight', data: { agentId, repos: ['owner/repo'] } }, f.owner).run();
   for (const { agentId } of identities) {
     const unavailable = await preflight(agentId);
     assert.equal(unavailable.data?.ready, false);
     assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /antigravity login/);
+  }
+  await runnerRef.update({ [`readiness.providers.${provider}.probeFailure`]: 'timeout' });
+  for (const { agentId } of identities) {
+    const unavailable = await preflight(agentId);
+    assert.equal(unavailable.data?.ready, false);
+    const problem = unavailable.data?.problems.find((p: any) => p.code === 'session');
+    assert.match(problem?.message || '', /no respondió a tiempo/);
+    assert.match(problem?.action || '', /conectividad/);
+    assert.doesNotMatch(problem?.action || '', /login/);
   }
   await runnerRef.update({ [`readiness.providers.${provider}.session`]: true });
   for (const { agentId } of identities) assert.equal((await preflight(agentId)).data?.ready, true);
