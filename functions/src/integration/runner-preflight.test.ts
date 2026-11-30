@@ -363,13 +363,13 @@ for (const mode of ['handoff', 'rework'] as const) {
   });
 }
 
-test('Gemini Dev and QA are persisted, listed and gated on local authentication', async () => {
+for (const provider of ['gemini', 'antigravity']) test(`${provider} Dev and QA are persisted, listed and gated on local authentication`, async () => {
   const f = await fixture();
   const runnerRef = db.collection('runners').doc(f.runnerId);
-  const identities = ['dev', 'qa'].map(role => ({ agentId: `${f.agentId}-gemini-${role}`, kind: 'gemini', role }));
+  const identities = ['dev', 'qa'].map(role => ({ agentId: `${f.agentId}-${provider}-${role}`, kind: provider, role }));
   for (const identity of identities) {
     const { agentId, kind, role } = identity;
-    const request = { actionCode: 'agents.create' as const, data: { workspaceId: f.workspaceId, agentId, kind, role, displayName: `Gemini ${role}` } };
+    const request = { actionCode: 'agents.create' as const, data: { workspaceId: f.workspaceId, agentId, kind, role, displayName: `${provider} ${role}` } };
     const created = await new CreateAgentAction(request, f.owner).run();
     assert.equal(created.success, true, created.error);
     const binding = await new UpdateAgentAction({ actionCode: 'agents.update', data: { agentId, runnerId: f.runnerId } }, f.owner).run();
@@ -383,13 +383,13 @@ test('Gemini Dev and QA are persisted, listed and gated on local authentication'
     assert.equal(stored?.role, role);
   }
 
-  await runnerRef.update({ 'readiness.identities': identities, 'readiness.providers.gemini': { cli: true, session: false } });
+  await runnerRef.update({ 'readiness.identities': identities, [`readiness.providers.${provider}`]: { cli: true, session: false } });
   const preflight = (agentId: string) => new PreflightAgentAction({ actionCode: 'runners.preflight', data: { agentId, repos: ['owner/repo'] } }, f.owner).run();
   for (const { agentId } of identities) {
     const unavailable = await preflight(agentId);
     assert.equal(unavailable.data?.ready, false);
-    assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /Gemini CLI/);
+    assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /Gemini CLI|antigravity login/);
   }
-  await runnerRef.update({ 'readiness.providers.gemini.session': true });
+  await runnerRef.update({ [`readiness.providers.${provider}.session`]: true });
   for (const { agentId } of identities) assert.equal((await preflight(agentId)).data?.ready, true);
 });

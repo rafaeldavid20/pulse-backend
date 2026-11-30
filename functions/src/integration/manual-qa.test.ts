@@ -318,14 +318,14 @@ test('QA cannot submit an approval when a webhook changes the reviewed scope dur
   } finally { stub.mock.restore(); }
 });
 
-test('Gemini QA reads Salesforce validation and records an accepted verdict through job-scoped Pulse MCP', async () => {
+for (const provider of ['gemini', 'antigravity']) test(`${provider} QA reads Salesforce validation and records an accepted verdict through job-scoped Pulse MCP`, async () => {
   const f = await fixture('enforce');
   const sha = '1'.repeat(40);
   await Promise.all([
-    db.collection('agents').doc(f.qa).update({ kind: 'gemini' }),
+    db.collection('agents').doc(f.qa).update({ kind: provider }),
     db.collection('runners').doc(f.runner).update({
-      'readiness.identities': [{ agentId: f.qa, kind: 'gemini', role: 'qa' }],
-      'readiness.providers.gemini': { cli: true, session: true },
+      'readiness.identities': [{ agentId: f.qa, kind: provider, role: 'qa' }],
+      [`readiness.providers.${provider}`]: { cli: true, session: true },
     }),
     db.collection('deployments').doc(f.id).set({
       id: f.id, workspaceId: f.ws, issueIds: [f.id], repoFullName: 'owner/app',
