@@ -4,6 +4,7 @@ import { generateKeyPairSync } from 'crypto';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { CreateAgentAction } from '../actions/agents/create-agent';
+import { GetAgentUsageAction } from '../actions/agents/get-usage';
 import { ListAgentsAction } from '../actions/agents/list-agents';
 import { PreflightAgentAction } from '../actions/runners/preflight-agent';
 import { UpdateAgentAction } from '../actions/agents/update-agent';
@@ -383,6 +384,13 @@ test('Antigravity Dev and QA are persisted, listed and gated on local authentica
     assert.equal(stored?.kind, kind);
     assert.equal(stored?.role, role);
   }
+  const to = new Date().toISOString();
+  const from = new Date(Date.now() - 60_000).toISOString();
+  const usage = await new GetAgentUsageAction({ actionCode: 'agents.getUsage', data: { workspaceId: f.workspaceId, from, to } }, f.owner).run();
+  assert.equal(usage.success, true, usage.error);
+  const usageAgents: Array<{ id: string; kind: string }> = usage.data?.agents ?? [];
+  assert.deepEqual(usageAgents.filter(agent => agent.kind === provider).map(agent => agent.id).sort(),
+    identities.map(identity => identity.agentId).sort());
 
   await runnerRef.update({ 'readiness.identities': identities, [`readiness.providers.${provider}`]: { cli: true, session: false } });
   const preflight = (agentId: string) => new PreflightAgentAction({ actionCode: 'runners.preflight', data: { agentId, repos: ['owner/repo'] } }, f.owner).run();

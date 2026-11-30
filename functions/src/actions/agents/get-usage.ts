@@ -30,7 +30,7 @@ export class GetAgentUsageAction extends PlatformActionHandler {
     const caller = await getWorkspaceMember(db, this.workspaceId!, this.caller.uid!);
     const agentsSnap = await db.collection('agents').where('workspaceId', '==', this.workspaceId).get();
     const agents = agentsSnap.docs.map((doc) => doc.data())
-      .filter((agent) => agent.runnerId && (agent.kind === 'claude' || agent.kind === 'codex' || agent.agent.kind === 'antigravity'))
+      .filter((agent) => agent.runnerId && (agent.kind === 'claude' || agent.kind === 'codex' || agent.kind === 'antigravity'))
       .filter((agent) => isWorkspaceAdmin(caller) || agent.ownerMemberId === this.caller.uid)
       .map((agent) => ({ id: agent.id, displayName: agent.displayName, kind: agent.kind, runnerId: agent.runnerId }));
     const visible = new Map(agents.map((agent) => [agent.id, agent.runnerId]));

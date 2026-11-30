@@ -49,7 +49,7 @@ export function parseRunnerUsageReport(value: unknown, provider: string): Runner
     inputTokens = direct + (cacheReadInputTokens ?? 0) + (cacheCreationInputTokens ?? 0);
     if (!Number.isSafeInteger(inputTokens)) throw new Error('inputTokens excede el rango seguro.');
   } else {
-    // Codex and Gemini input_tokens already include cached_input_tokens.
+    // Codex input_tokens already includes cached_input_tokens.
     inputTokens = counter(raw.input_tokens, 'input_tokens');
     outputTokens = counter(raw.output_tokens, 'output_tokens');
     cacheReadInputTokens = optionalCounter(raw.cached_input_tokens, 'cached_input_tokens');
