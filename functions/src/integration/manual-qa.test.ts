@@ -14,6 +14,8 @@ import { todayKey } from '../common/utils/dispatch-counter';
 import { qaDispatchTrigger } from '../triggers/qa-dispatch';
 import { agentDispatchTrigger } from '../triggers/agent-dispatch';
 import * as github from '../github/client';
+import { buildMcpTransport } from '../mcp/server';
+import { QA_SCOPES } from '../mcp/scopes';
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('Firestore Emulator required');
 if (!getApps().length) initializeApp({ projectId: 'pulse-integration' });
@@ -314,4 +316,68 @@ test('QA cannot submit an approval when a webhook changes the reviewed scope dur
     assert.notEqual(issue.status,'done');
     assert.ok(issue.reviewScopeInvalidatedAt);
   } finally { stub.mock.restore(); }
+});
+
+test('Gemini QA reads Salesforce validation and records an accepted verdict through job-scoped Pulse MCP', async () => {
+  const f = await fixture('enforce');
+  const sha = '1'.repeat(40);
+  await Promise.all([
+    db.collection('agents').doc(f.qa).update({ kind: 'gemini' }),
+    db.collection('runners').doc(f.runner).update({
+      'readiness.identities': [{ agentId: f.qa, kind: 'gemini', role: 'qa' }],
+      'readiness.providers.gemini': { cli: true, session: true },
+    }),
+    db.collection('deployments').doc(f.id).set({
+      id: f.id, workspaceId: f.ws, issueIds: [f.id], repoFullName: 'owner/app',
+      sha, mode: 'validate', trigger: 'pr_validation', status: 'succeeded',
+      startedAt: new Date().toISOString(),
+    }),
+  ]);
+  const queued = await request(f);
+  assert.equal(queued.success, true, queued.error);
+  const jobId = queued.data!.jobId;
+  await db.collection('runner_jobs').doc(jobId).update({ status: 'delivered', deliveredAt: new Date().toISOString() });
+
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const transport = await buildMcpTransport({
+      workspaceId: f.ws, agentId: f.qa, createdBy: f.human, source: 'api_key',
+      scopes: QA_SCOPES, jobId, issueId: f.id, runnerId: f.runner, repoFullNames: ['owner/app', 'owner/backend'],
+    });
+    try {
+      const response = await transport.handleRequest(new Request('http://localhost/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+          name, arguments: { identifier: f.issue.identifier, ...args },
+        } }),
+      }));
+      assert.equal(response.ok, true);
+      const { result, error }: any = await response.json();
+      assert.equal(error, undefined, JSON.stringify(error));
+      assert.notEqual(result.isError, true, JSON.stringify(result));
+      const data = JSON.parse(result.content[0].text);
+      assert.equal(data.error, undefined, data.error);
+      return data;
+    } finally {
+      await transport.close();
+    }
+  };
+
+  await call('pulse_next_review');
+  assert.equal((await current(f)).review.state, 'running');
+  const { validations } = await call('pulse_get_deployment');
+  assert.equal(validations[0].sha, sha);
+  assert.equal(validations[0].status, 'succeeded');
+  const note = 'Se verificó la validación de Salesforce.';
+  const { id: commentId } = await call('pulse_comment_issue', { body: note });
+  assert.equal((await db.collection('comments').doc(commentId).get()).data()?.body, note);
+  const verdict = 'Validación de Salesforce verificada contra el HEAD.';
+  const submitted = await call('pulse_submit_review', {
+    verdict, criteriaResults: [{ criterionId: 'criterion', result: 'pass', evidence: `Validación ${sha}` }],
+  });
+  assert.equal(submitted.outcome, 'approved');
+  const { review } = await current(f);
+  assert.equal(review.verdict, verdict);
+  assert.equal(review.state, 'approved');
+  assert.equal(review.reviewerId, f.qa);
 });
