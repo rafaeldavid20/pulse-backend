@@ -7,7 +7,7 @@ import { getWorkspaceMember, isWorkspaceAdmin } from '../../common/utils/agent-a
 
 const AGENT_ROLES: AgentRole[] = ['dev', 'qa'];
 const AGENT_QA_MODES: AgentQaMode[] = ['shadow', 'enforce'];
-const AGENT_KINDS: AgentKind[] = ['claude', 'codex', 'chatgpt'];
+const AGENT_KINDS: AgentKind[] = ['claude', 'codex', 'antigravity', 'chatgpt'];
 const AGENT_VISIBILITIES: AgentVisibility[] = ['personal', 'public'];
 
 /**
@@ -42,7 +42,7 @@ export class CreateAgentAction extends PlatformActionHandler {
       throw new Error(`role inválido: '${data.role}'. Debe ser 'dev' o 'qa'.`);
     }
     if (!AGENT_KINDS.includes(data.kind)) {
-      throw new Error(`kind inválido: '${data.kind}'. Debe ser 'claude' o 'codex'.`);
+      throw new Error(`kind inválido: '${data.kind}'. Debe ser 'claude', 'codex', 'antigravity' o 'chatgpt'.`);
     }
     const visibility: AgentVisibility = data.visibility ?? 'personal';
     if (!AGENT_VISIBILITIES.includes(visibility)) {

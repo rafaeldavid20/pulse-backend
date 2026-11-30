@@ -34,6 +34,41 @@ test('report parser strips output, account and credential fields, rejects malfor
   assert.throws(() => parseRunnerReadiness({ ...readiness, repositories: [{ repo: 'https://token@host/repo', accessible: true }] }));
 });
 
+test('Antigravity diagnostics survive readiness parsing as fixed codes only', () => {
+  const antigravityAgent = { ...agent, kind: 'antigravity' };
+  const input = (probeFailure?: string, cli = true, session = false) => ({
+    ...readiness,
+    identities: [{ ...readiness.identities[0], kind: 'antigravity' }],
+    providers: { ...readiness.providers, antigravity: { cli, session, probeFailure, output: 'synthetic-account@example.invalid' } },
+  });
+  for (const [code, message, action] of [
+    ['authentication_required', /iniciar sesión/, /antigravity login/],
+    ['timeout', /no respondió a tiempo/, /conectividad/],
+    ['quota', /cuota/, /renueve/],
+    ['model_unavailable', /modelo Gemini/, /Gemini 4 Neon/],
+    ['network_error', /conectarse/, /red/],
+    ['probe_failed', /no pudo verificar/, /disponibilidad/],
+  ] as const) {
+    const report = parseRunnerReadiness(input(code));
+    assert.deepEqual(report.providers.antigravity, { cli: true, session: false, probeFailure: code });
+    const result = check(antigravityAgent, { ...runner, readiness: report });
+    assert.equal(result.ready, false);
+    assert.equal(result.problems.length, 1);
+    assert.match(result.problems[0].message, message);
+    assert.match(result.problems[0].action, action);
+  }
+  for (const invalid of [undefined, '__proto__', 'synthetic-account@example.invalid']) {
+    const report = parseRunnerReadiness(input(invalid));
+    assert.deepEqual(report.providers.antigravity, { cli: true, session: false });
+    assert.doesNotMatch(check(antigravityAgent, { ...runner, readiness: report }).problems[0].action, /login/);
+  }
+  const healthy = parseRunnerReadiness(input('timeout', true, true));
+  assert.deepEqual(healthy.providers.antigravity, { cli: true, session: true });
+  assert.equal(check(antigravityAgent, { ...runner, readiness: healthy }).ready, true);
+  const missing = parseRunnerReadiness(input('authentication_required', false));
+  assert.deepEqual(check(antigravityAgent, { ...runner, readiness: missing }).problems.map(problem => problem.code), ['cli']);
+});
+
 test('project-scoped preflight gates old Runners and does not require duplicate allowlists', () => {
   const old = runnerPreflight(agent, runner, 'ws-1', [], 'task', now, true);
   assert.equal(old.ready, false);

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'crypto';
 import { initializeApp, getApps } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
+import { CreateAgentAction } from '../actions/agents/create-agent';
+import { GetAgentUsageAction } from '../actions/agents/get-usage';
+import { ListAgentsAction } from '../actions/agents/list-agents';
 import { PreflightAgentAction } from '../actions/runners/preflight-agent';
 import { UpdateAgentAction } from '../actions/agents/update-agent';
 import { enqueueRunnerJob } from '../common/utils/runner-jobs';
@@ -360,3 +363,51 @@ for (const mode of ['handoff', 'rework'] as const) {
     assert.deepEqual(await counts(f), { jobs: 1, runs: 1, budget: 1 });
   });
 }
+
+test('Antigravity Dev and QA are persisted, listed and gated on local authentication', async () => {
+  const provider = 'antigravity';
+  const f = await fixture();
+  const runnerRef = db.collection('runners').doc(f.runnerId);
+  const identities = ['dev', 'qa'].map(role => ({ agentId: `${f.agentId}-${provider}-${role}`, kind: provider, role }));
+  for (const identity of identities) {
+    const { agentId, kind, role } = identity;
+    const request = { actionCode: 'agents.create' as const, data: { workspaceId: f.workspaceId, agentId, kind, role, displayName: `${provider} ${role}` } };
+    const created = await new CreateAgentAction(request, f.owner).run();
+    assert.equal(created.success, true, created.error);
+    const binding = await new UpdateAgentAction({ actionCode: 'agents.update', data: { agentId, runnerId: f.runnerId } }, f.owner).run();
+    assert.equal(binding.success, true, binding.error);
+  }
+  const listed = await new ListAgentsAction({ actionCode: 'agents.list', data: { workspaceId: f.workspaceId } }, f.owner).run();
+  assert.equal(listed.success, true, listed.error);
+  for (const { agentId, kind, role } of identities) {
+    const stored = listed.data?.agents.find((agent: any) => agent.id === agentId);
+    assert.equal(stored?.kind, kind);
+    assert.equal(stored?.role, role);
+  }
+  const to = new Date().toISOString();
+  const from = new Date(Date.now() - 60_000).toISOString();
+  const usage = await new GetAgentUsageAction({ actionCode: 'agents.getUsage', data: { workspaceId: f.workspaceId, from, to } }, f.owner).run();
+  assert.equal(usage.success, true, usage.error);
+  const usageAgents: Array<{ id: string; kind: string }> = usage.data?.agents ?? [];
+  assert.deepEqual(usageAgents.filter(agent => agent.kind === provider).map(agent => agent.id).sort(),
+    identities.map(identity => identity.agentId).sort());
+
+  await runnerRef.update({ 'readiness.identities': identities, [`readiness.providers.${provider}`]: { cli: true, session: false, probeFailure: 'authentication_required' } });
+  const preflight = (agentId: string) => new PreflightAgentAction({ actionCode: 'runners.preflight', data: { agentId, repos: ['owner/repo'] } }, f.owner).run();
+  for (const { agentId } of identities) {
+    const unavailable = await preflight(agentId);
+    assert.equal(unavailable.data?.ready, false);
+    assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /antigravity login/);
+  }
+  await runnerRef.update({ [`readiness.providers.${provider}.probeFailure`]: 'timeout' });
+  for (const { agentId } of identities) {
+    const unavailable = await preflight(agentId);
+    assert.equal(unavailable.data?.ready, false);
+    const problem = unavailable.data?.problems.find((p: any) => p.code === 'session');
+    assert.match(problem?.message || '', /no respondió a tiempo/);
+    assert.match(problem?.action || '', /conectividad/);
+    assert.doesNotMatch(problem?.action || '', /login/);
+  }
+  await runnerRef.update({ [`readiness.providers.${provider}.session`]: true });
+  for (const { agentId } of identities) assert.equal((await preflight(agentId)).data?.ready, true);
+});

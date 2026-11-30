@@ -1,5 +1,5 @@
 export interface RunnerExecutionMetadata {
-  provider: 'codex' | 'claude';
+  provider: 'codex' | 'claude' | 'antigravity';
   cliVersion: string;
   requestedModel: string | null;
   requestedModelSource: 'local_profile' | 'provider_default';
@@ -18,7 +18,7 @@ const SAFE_VALUE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 export function parseRunnerExecutionMetadata(value: unknown): RunnerExecutionMetadata | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const v = value as Record<string, unknown>;
-  if (!['codex', 'claude'].includes(String(v.provider))
+  if (!['codex', 'claude', 'antigravity'].includes(String(v.provider))
     || !(v.cliVersion === 'unknown' || (typeof v.cliVersion === 'string' && /^\d+\.\d+\.\d+$/.test(v.cliVersion)))
     || !(v.requestedModel === null || (typeof v.requestedModel === 'string' && SAFE_VALUE.test(v.requestedModel)))
     || !['local_profile', 'provider_default'].includes(String(v.requestedModelSource))
