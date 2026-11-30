@@ -25,7 +25,7 @@ function optionalCounter(value: unknown, name: string): number | undefined {
 export function parseRunnerUsageReport(value: unknown, provider: string): RunnerUsageReport {
   // Legacy/unknown agent kinds can still finish a job. Their usage format is
   // unsupported, so discard the entire report rather than storing raw fields.
-  if (provider !== 'claude' && provider !== 'codex' && provider !== 'gemini' && provider !== 'antigravity') return { usage: null };
+  if (provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity') return { usage: null };
   if (value === undefined || value === null) return { usage: null };
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('El reporte de uso debe ser un objeto.');
   const report = value as Record<string, unknown>;

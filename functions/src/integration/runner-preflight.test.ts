@@ -363,7 +363,8 @@ for (const mode of ['handoff', 'rework'] as const) {
   });
 }
 
-for (const provider of ['gemini', 'antigravity']) test(`${provider} Dev and QA are persisted, listed and gated on local authentication`, async () => {
+test('Antigravity Dev and QA are persisted, listed and gated on local authentication', async () => {
+  const provider = 'antigravity';
   const f = await fixture();
   const runnerRef = db.collection('runners').doc(f.runnerId);
   const identities = ['dev', 'qa'].map(role => ({ agentId: `${f.agentId}-${provider}-${role}`, kind: provider, role }));
@@ -388,7 +389,7 @@ for (const provider of ['gemini', 'antigravity']) test(`${provider} Dev and QA a
   for (const { agentId } of identities) {
     const unavailable = await preflight(agentId);
     assert.equal(unavailable.data?.ready, false);
-    assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /Gemini CLI|antigravity login/);
+    assert.match(unavailable.data?.problems.find((p: any) => p.code === 'session')?.action || '', /antigravity login/);
   }
   await runnerRef.update({ [`readiness.providers.${provider}.session`]: true });
   for (const { agentId } of identities) assert.equal((await preflight(agentId)).data?.ready, true);

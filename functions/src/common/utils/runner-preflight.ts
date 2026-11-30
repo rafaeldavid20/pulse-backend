@@ -1,13 +1,13 @@
 import { isRunnerAvailable, RUNNER_HEARTBEAT_TTL_MS } from './runner-availability';
 import { agentAllowedRepos, agentVisibility } from './agent-authorization';
 
-type RunnerProvider = 'codex' | 'claude' | 'gemini' | 'antigravity';
+type RunnerProvider = 'codex' | 'claude' | 'antigravity';
 type ProviderReadiness = { cli: boolean; session: boolean };
 
 export interface RunnerReadiness {
   workspaceId: string;
   identities: Array<{ agentId: string; kind: RunnerProvider; role: 'dev' | 'qa' }>;
-  providers: Record<'codex' | 'claude', ProviderReadiness> & Partial<Record<'gemini' | 'antigravity', ProviderReadiness>>;
+  providers: Record<'codex' | 'claude', ProviderReadiness> & Partial<Record<'antigravity', ProviderReadiness>>;
   repositories: Array<{ repo: string; accessible: boolean }>;
   jobProtocolVersion?: 2 | 3;
   prPublicationModeVersion?: 1;
@@ -21,12 +21,12 @@ export interface RunnerReadiness {
 export function parseRunnerReadiness(value: any): RunnerReadiness {
   if (!value || typeof value.workspaceId !== 'string' || !Array.isArray(value.identities) || value.identities.length > 50 || !Array.isArray(value.repositories) || value.repositories.length > 100) throw new Error('Invalid Runner readiness.');
   const identities = value.identities.map((identity: any) => {
-    if (!identity || !/^[-A-Za-z0-9_]{1,100}$/.test(identity.agentId) || !['codex', 'claude', 'gemini', 'antigravity'].includes(identity.kind) || !['dev', 'qa'].includes(identity.role)) throw new Error('Invalid Runner identity.');
+    if (!identity || !/^[-A-Za-z0-9_]{1,100}$/.test(identity.agentId) || !['codex', 'claude', 'antigravity'].includes(identity.kind) || !['dev', 'qa'].includes(identity.role)) throw new Error('Invalid Runner identity.');
     return { agentId: identity.agentId, kind: identity.kind, role: identity.role };
   });
   const providers = {} as RunnerReadiness['providers'];
-  for (const kind of ['codex', 'claude', 'gemini', 'antigravity'] as const) {
-    if ((kind === 'gemini' || kind === 'antigravity') && value.providers?.[kind] === undefined) continue;
+  for (const kind of ['codex', 'claude', 'antigravity'] as const) {
+    if (kind === 'antigravity' && value.providers?.[kind] === undefined) continue;
     if (typeof value.providers?.[kind]?.cli !== 'boolean' || typeof value.providers?.[kind]?.session !== 'boolean') throw new Error('Invalid provider readiness.');
     providers[kind] = { cli: value.providers[kind].cli, session: value.providers[kind].session };
   }
@@ -69,10 +69,10 @@ export function runnerPreflight(agent: any, runner: any, workspaceId: string, re
   const checked = Date.parse(runner?.readinessCheckedAt || '');
   if (!readiness || !Number.isFinite(checked) || checked > now || now - checked > RUNNER_HEARTBEAT_TTL_MS) fail('readiness', 'La preparación local no tiene una verificación reciente.', 'Actualizá el Runner y ejecutá pulse-runner diagnose; luego reintentá la verificación.');
   const identity = readiness?.identities?.find((entry) => entry.agentId === agent?.id);
-  if (readiness?.workspaceId !== workspaceId || !identity || identity.kind !== agent?.kind || identity.role !== role) fail('identity', 'La identidad local no coincide con agente, proveedor y rol de Pulse.', 'En la máquina del Runner ejecutá pulse-runner identity add --agent ID --agent-kind codex|claude|gemini|antigravity --agent-role dev|qa con los valores de este agente.');
+  if (readiness?.workspaceId !== workspaceId || !identity || identity.kind !== agent?.kind || identity.role !== role) fail('identity', 'La identidad local no coincide con agente, proveedor y rol de Pulse.', 'En la máquina del Runner ejecutá pulse-runner identity add --agent ID --agent-kind codex|claude|antigravity --agent-role dev|qa con los valores de este agente.');
   const provider = readiness?.providers?.[agent?.kind as RunnerProvider];
-  if (!publicationOnly && !provider?.cli) fail('cli', 'El CLI del proveedor no está disponible.', agent?.kind === 'antigravity' ? 'Instalá Antigravity CLI 1.5.20 o superior en la máquina del Runner y reiniciá el servicio.' : agent?.kind === 'gemini' ? 'Instalá o actualizá @google/gemini-cli en la máquina del Runner y reiniciá el servicio.' : 'Instalá el CLI de Codex o Claude en la máquina del Runner y reiniciá el servicio.');
-  if (!publicationOnly && !provider?.session) fail('session', 'No hay una sesión local utilizable del proveedor.', agent?.kind === 'antigravity' ? 'Ejecutá pulse-runner antigravity login con el usuario del servicio, iniciá sesión con Google y luego ejecutá pulse-runner diagnose.' : agent?.kind === 'gemini' ? 'Configurá Gemini CLI con una clave API compatible, Vertex AI o una cuenta empresarial en el usuario del servicio Runner. Ejecutá pulse-runner diagnose y verificá cuota y conectividad.' : agent?.kind === 'claude' ? 'Ejecutá claude auth login en la máquina y usuario del Runner; luego pulse-runner diagnose.' : 'Ejecutá codex login en la máquina y usuario del Runner; luego pulse-runner diagnose.');
+  if (!publicationOnly && !provider?.cli) fail('cli', 'El CLI del proveedor no está disponible.', agent?.kind === 'antigravity' ? 'Instalá Antigravity CLI 1.5.20 o superior en la máquina del Runner y reiniciá el servicio.' : 'Instalá el CLI de Codex o Claude en la máquina del Runner y reiniciá el servicio.');
+  if (!publicationOnly && !provider?.session) fail('session', 'No hay una sesión local utilizable del proveedor.', agent?.kind === 'antigravity' ? 'Ejecutá pulse-runner antigravity login con el usuario del servicio, iniciá sesión con Google y luego ejecutá pulse-runner diagnose.' : agent?.kind === 'claude' ? 'Ejecutá claude auth login en la máquina y usuario del Runner; luego pulse-runner diagnose.' : 'Ejecutá codex login en la máquina y usuario del Runner; luego pulse-runner diagnose.');
   if (!projectScoped && !repos.length) fail('repository', 'No hay repositorio para verificar.', 'Configurá un repo permitido para el agente.');
   for (const repo of projectScoped ? [] : repos) {
     if (!runner?.connectedRepos?.includes(repo) || (role !== 'qa' && !agentAllowedRepos(agent || {}).includes(repo))) fail('repository', `El repo ${repo} no está autorizado.`, 'Conectá el repo al agente y agregalo con pulse-runner repo add owner/repo.');

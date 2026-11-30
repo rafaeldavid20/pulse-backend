@@ -318,7 +318,8 @@ test('QA cannot submit an approval when a webhook changes the reviewed scope dur
   } finally { stub.mock.restore(); }
 });
 
-for (const provider of ['gemini', 'antigravity']) test(`${provider} QA reads Salesforce validation and records an accepted verdict through job-scoped Pulse MCP`, async () => {
+test('Antigravity QA reads Salesforce validation and records an accepted verdict through job-scoped Pulse MCP', async () => {
+  const provider = 'antigravity';
   const f = await fixture('enforce');
   const sha = '1'.repeat(40);
   await Promise.all([
