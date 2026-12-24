@@ -4,6 +4,7 @@ import { initializeApp, getApps } from 'firebase-admin/app';
 import { getFirestore } from 'firebase-admin/firestore';
 import { registerIssueReadTools } from '../mcp/tools/read-issues';
 import { COMPACT_BUDGET, compactPage } from '../mcp/tools/compact-issue';
+import { buildMcpTransport } from '../mcp/server';
 
 if (!process.env.FIRESTORE_EMULATOR_HOST) throw new Error('Firestore emulator required');
 if (!getApps().length) initializeApp({ projectId: 'pulse-integration' });
@@ -91,4 +92,43 @@ test('fragments reconstruct oversized criteria, DoD and findings without loss or
   } while (continuation);
   assert.ok(pages > 3);
   assert.deepEqual(JSON.parse(text), value);
+});
+
+test('job transport projects authorization lookup and returns legacy PR refs in both compact tools', async () => {
+  const legacy = { repoFullName: 'owner/repo', prNumber: 42, headSha: 'abc123' };
+  await db.collection('issues').doc(id).update({ gitRefs: [], git: legacy, 'review.prs': [] });
+  const principal = { workspaceId, agentId: 'agent', createdBy: 'user', scopes: ['issues:read', 'reviews:read'], source: 'api_key' as const, jobId: 'job', issueId: id, repoFullName: 'owner/repo' };
+  const queryProto = Object.getPrototypeOf(db.collection('issues').where('workspaceId', '==', workspaceId));
+  const originalGet = queryProto.get;
+  const projections: any[] = [];
+  queryProto.get = function (...args: any[]) {
+    projections.push(this._queryOptions.projection);
+    return originalGet.apply(this, args);
+  };
+  try {
+    for (const name of ['pulse_get_issue', 'pulse_get_review_context']) {
+      const transport = await buildMcpTransport(principal);
+      try {
+        const invoke = async (identifier: string) => {
+          const response = await transport.handleRequest(new Request('http://localhost/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { identifier, view: 'compact' } } }) }));
+          return (await response.json() as any).result;
+        };
+        projections.length = 0;
+        const result = await invoke('TES-387');
+        assert.deepEqual(projections[0], { fields: [{ fieldPath: '__name__' }] });
+        const page = JSON.parse(result.content[0].text);
+        assert.deepEqual(JSON.parse(page.fragment).gitRefs, [legacy]);
+      } finally { await transport.close(); }
+      const deniedTransport = await buildMcpTransport(principal);
+      try {
+        const denied = await deniedTransport.handleRequest(new Request('http://localhost/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { identifier: 'TES-999', view: 'compact' } } }) }));
+        assert.equal((await denied.json() as any).result.isError, true);
+      } finally { await deniedTransport.close(); }
+    }
+    const foreign = await buildMcpTransport({ ...principal, workspaceId: 'other-workspace' });
+    try {
+      const response = await foreign.handleRequest(new Request('http://localhost/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'pulse_get_issue', arguments: { identifier: 'TES-387', view: 'compact' } } }) }));
+      assert.equal((await response.json() as any).result.isError, true);
+    } finally { await foreign.close(); }
+  } finally { queryProto.get = originalGet; }
 });

@@ -23,7 +23,8 @@ export async function compactIssue(workspaceId: string, identifier: string, cont
     criteria: (issue.acceptanceCriteria || []).filter((c: any) => c.accepted !== false),
     definitionOfDone: dod,
     review: { attempt: issue.review?.attempt, state: issue.review?.state, findings: (issue.review?.findings || []).filter((f: any) => f.status === 'open'), prs: issue.review?.prs || [] },
-    gitRefs: issue.gitRefs || (issue.git ? [issue.git] : []),
+    gitRefs: Array.isArray(issue.gitRefs) && issue.gitRefs.length > 0
+      ? issue.gitRefs : issue.git?.repoFullName && issue.git?.prNumber !== undefined ? [issue.git] : [],
   };
   return compactPage(data, continuation);
 }
