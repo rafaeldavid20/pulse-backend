@@ -23,7 +23,7 @@ export async function jobCanAccessArgs(principal: McpPrincipal, args: Record<str
   if (!identifier) return false;
   if (identifier === principal.issueId) return true;
   const byIdentifier = await getFirestore().collection('issues')
-    .where('workspaceId', '==', principal.workspaceId).where('identifier', '==', identifier).limit(1).get();
+    .where('workspaceId', '==', principal.workspaceId).where('identifier', '==', identifier).select().limit(1).get();
   return !byIdentifier.empty && byIdentifier.docs[0].id === principal.issueId;
 }
 
